@@ -112,27 +112,37 @@ keys. Use a VPN if you want to reach it when you're out. Don't forward the ports
 
 Anyone who knows the name of an ntfy.sh topic can read it, so make the name long and random.
 
-Your passwords and pairing keys are in `config.yaml`, `runtime.json` and `data/`. Git ignores all three. If you open
-an issue, leave those out, and your HomeKit code too.
+Your passwords are in `config.yaml` and the pairing keys are in `data/`. Git ignores both. If you open an issue, leave those
+out, and your HomeKit code too.
 
 ## How it decides
 
-**Who's home.** It pings each phone every minute. Sleeping iPhones often ignore a ping but still answer ARP, so
+### Who's home
+
+It pings each phone every minute. Sleeping iPhones often ignore a ping but still answer ARP, so
 either one counts. When nobody has been seen for `away_after_minutes`, any room set higher than `away_temperature`
 comes down to it. If tado's schedule raises a room while you're out, it gets turned down again and the new target
 is used when you're back.
 
-**Open windows.** If a room is calling for heat and falls by `drop_c` within `window_minutes`, it goes off. It comes
+### Open windows
+
+If a room is calling for heat and falls by `drop_c` within `window_minutes`, it goes off. It comes
 back on once it has warmed by `recover_c` from its lowest point, or after `off_minutes`. If you'd rather it always
 waited the full time, turn off "Resume early" on the dashboard. If everyone leaves while a room is still off, the
 push tells you which one.
 
-**Rooms that won't warm up.** If a room is a degree or more under target and gains less than 0.3 degrees in an
+### Rooms that won't warm up
+
+If a room is a degree or more under target and gains less than 0.3 degrees in an
 hour, you get a push. When several rooms do it together, it's probably the boiler.
 
-**Damp rooms.** 65% humidity for two hours by default. You can set a different limit for each room.
+### Damp rooms
 
-**Bedrooms at night.** You pick the rooms and the limits. You'll get at most one too hot and one too cold push per
+You get a push after two hours at 65% humidity or more. You can set a different limit for each room.
+
+### Bedrooms at night
+
+You pick the rooms and the limits. You'll get at most one too hot and one too cold push per
 room each night. Leave a couple of degrees above your usual target, because radiators keep giving out heat after the
 valve shuts.
 

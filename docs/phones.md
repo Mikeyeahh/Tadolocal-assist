@@ -1,12 +1,10 @@
 # Setting up your phones
 
-There are two separate things here, and you can do either one on its own:
+Basic home and away needs nothing on your phones. The Pi just looks for them on the WiFi. This page is for the two
+optional extras, and you can do one without the other:
 
-1. [Notifications](#notifications), so the Pi can tell you what it's doing.
-2. [Heating before you get home](#heating-before-you-get-home), using your phone's location.
-
-You don't need either for basic home and away. That works by looking for your phones on the WiFi, with nothing
-installed on them.
+* [Notifications](#notifications) when the heating does something.
+* [Heating before you get home](#heating-before-you-get-home), triggered by your phone's location.
 
 Both use [ntfy](https://ntfy.sh), a free service that passes messages between devices. Messages go to a named
 "topic", and you don't need an account. Anyone who knows the name of a topic can read it, so treat the name like a
@@ -83,8 +81,8 @@ don't want out of the `events` list in the config.
 The Pi only sees your phone once it's back on the WiFi, so on its own it starts heating as you walk in. To get a head start,
 your phone can tell it when you're nearby.
 
-The phone does the location part and sends one short message when you cross a circle around your house. Your location
-never leaves the phone.
+The phone works out where you are and sends one short message when you cross a circle around your house. The Pi never gets
+your location, only that message.
 
 ### On the Pi
 
