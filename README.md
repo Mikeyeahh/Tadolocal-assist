@@ -179,6 +179,11 @@ python -m unittest discover -s tests
 
 These use a pretend house, so you don't need a bridge.
 
+## Buy me a coffee
+
+It's free to use. If it's saved you some hassle and you'd like to say thanks, you can
+[buy me a coffee](https://buymeacoffee.com/mikeyeah).
+
 ## Licence
 
 [MIT](LICENSE). TadoLocal is a separate project under Apache 2.0, and this wouldn't exist without it.
