@@ -84,7 +84,7 @@ sudo nano /opt/tado-aa-local/config.yaml
 ```
 
 Put in your phones' addresses, a dashboard password (`openssl rand -hex 12` will make one) and an ntfy topic
-(`openssl rand -hex 16`), and subscribe to that topic in the ntfy app. Leave `dry_run: true` where it is.
+(`openssl rand -hex 16`). Leave `dry_run: true` where it is.
 
 ```
 sudo systemctl enable --now tado-aa-controller
@@ -93,6 +93,9 @@ journalctl -fu tado-aa-controller
 
 The dashboard is at `http://<pi>:8080`. While it's in dry run it only logs what it would have done. Leave it like
 that for a day, and if you agree with its decisions, turn on Live control on the dashboard.
+
+To get alerts on your phone, or have the heating come on before you're home, see
+[Setting up your phones](docs/phones.md).
 
 There's a `docker-compose.yml` for 64 bit machines too. I don't use it myself, so it's had much less testing.
 
@@ -138,16 +141,9 @@ in `config.yaml`.
 
 ### Heating before you get home
 
-Set `arrival.enabled: true`, with a second random topic and a secret word, and restart. Your phone then needs to
-POST this to `https://ntfy.sh` as JSON:
-
-```
-{"topic": "<arrival topic>", "message": "arriving <secret> <your name>"}
-```
-
-On an iPhone that's a shortcut with one Get Contents of URL action, run by an Arrive automation with a wide circle
-around your house. The heating goes back to normal until a phone joins the WiFi, or `window_minutes` runs out.
-Sending `cancel <secret>` stops it.
+Home and away works from your phones being on the WiFi, not from GPS, so by default the heating starts when you walk in. If you'd
+like it warm by then, your phone can send the Pi a message when you get close. [Setting up your phones](docs/phones.md#heating-before-you-get-home)
+has the steps for iPhone and Android.
 
 ### If your pushes turn up late
 
