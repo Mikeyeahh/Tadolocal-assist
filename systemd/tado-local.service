@@ -1,0 +1,14 @@
+[Unit]
+Description=TadoLocal (HomeKit API for the tado bridge)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=tado
+WorkingDirectory=/opt/tado-aa-local
+ExecStart=/opt/tado-aa-local/venv/bin/tado-local --state /opt/tado-aa-local/data/tado-local.db
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

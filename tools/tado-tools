@@ -1,0 +1,442 @@
+#!/usr/bin/env bash
+# tado-tools: encrypted backups, restore onto a new SD card, and safe updates
+# for the heating Pi (tado-aa-local + TadoLocal + WireGuard settings).
+#
+#   sudo ./tado-tools setup                first run: choose where backups go, start the nightly job
+#   sudo tado-tools backup                 back up now
+#   sudo tado-tools list                   show the backups
+#   sudo tado-tools restore                rebuild a new card from the latest backup
+#   sudo tado-tools update [controller.py] install a new controller, roll back if it does not run
+#   sudo tado-tools rollback               go back to the previous controller
+set -euo pipefail
+
+APP=/opt/tado-aa-local
+CONF=/etc/tado-backup
+VAR=/var/lib/tado-backup
+SELF=/usr/local/sbin/tado-tools
+UNIT=tado-aa-controller
+REPO_NAME=heating-pi-backup
+KEEP=(--keep-daily 14 --keep-weekly 8 --keep-monthly 12)
+
+say()  { printf '%s\n' "$*"; }
+die()  { printf 'Error: %s\n' "$*" >&2; exit 1; }
+ask()  { local v; read -r -p "$1" v </dev/tty; printf '%s' "$v"; }
+askpw(){ local v; read -r -s -p "$1" v </dev/tty; printf '\n' >/dev/tty; printf '%s' "$v"; }
+trap 'printf "Stopped at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+
+[ "$(id -u)" = 0 ] || die "run this with sudo"
+umask 077
+ME=$(readlink -f "$0")
+
+# ---------------------------------------------------------------- connection
+load() {
+  [ -f "$CONF/env" ] || die "backups are not set up yet, run: sudo $0 setup"
+  # shellcheck disable=SC1091
+  . "$CONF/env"
+  export RESTIC_REPOSITORY RESTIC_PASSWORD_FILE="$CONF/password" RESTIC_CACHE_DIR="$VAR/cache"
+  export RCLONE_CONFIG="$CONF/rclone.conf"
+}
+
+r() {
+  if [ -n "${SFTP_COMMAND:-}" ]; then restic -o sftp.command="$SFTP_COMMAND" "$@"; else restic "$@"; fi
+}
+
+packages() {
+  local missing=() p
+  for p in "$@"; do dpkg -s "$p" >/dev/null 2>&1 || missing+=("$p"); done
+  [ ${#missing[@]} = 0 ] && return 0
+  say "Installing: ${missing[*]}"
+  apt-get update -qq
+  DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${missing[@]}" >/dev/null
+}
+
+connect_ssh() {
+  local host user port key="$CONF/ssh_key"
+  host=$(ask "Server address (name or IP): ")
+  user=$(ask "User on the server [pibackup]: "); user=${user:-pibackup}
+  port=$(ask "SSH port [22]: "); port=${port:-22}
+  [[ "$host" =~ ^[A-Za-z0-9.:_-]+$ && "$user" =~ ^[A-Za-z0-9._-]+$ && "$port" =~ ^[0-9]+$ ]] \
+    || die "that address, user or port does not look right"
+  [ -f "$key" ] || ssh-keygen -q -t ed25519 -N '' -C heating-pi-backup -f "$key"
+  cat <<TXT
+
+Run these lines on the SERVER (not on this Pi). They create a user that can
+only copy files, with no shell:
+
+  sudo adduser --disabled-password --gecos "" $user
+  sudo install -d -m 700 -o $user -g $user /home/$user/.ssh
+  echo 'restrict,command="internal-sftp" $(cat "$key.pub")' | sudo tee /home/$user/.ssh/authorized_keys >/dev/null
+  sudo chown $user:$user /home/$user/.ssh/authorized_keys
+  sudo chmod 600 /home/$user/.ssh/authorized_keys
+
+TXT
+  ask "Press Enter here when that is done " >/dev/null
+  local cmd="ssh -p $port -i $key -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15"
+  cmd+=" -o ServerAliveInterval=30 -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=$CONF/known_hosts"
+  SFTP_COMMAND="$cmd $user@$host -s sftp"
+  RESTIC_REPOSITORY="sftp:$user@$host:$REPO_NAME"
+  # shellcheck disable=SC2086
+  echo pwd | sftp -q -b - -P "$port" -i "$key" -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new \
+    -o UserKnownHostsFile="$CONF/known_hosts" -o ConnectTimeout=15 "$user@$host" >/dev/null \
+    || die "could not log in to $user@$host. Check the lines above were run on the server."
+  say "Connected to the server."
+}
+
+connect_cloud() {  # drive or dropbox, both through rclone
+  local kind=$1 label id secret=""
+  packages rclone
+  export RCLONE_CONFIG="$CONF/rclone.conf"
+  if [ "$kind" = drive ]; then label="Google"; else label="Dropbox"; fi
+  cat <<TXT
+
+The $label sign in happens in the browser on your Mac. For that, this SSH
+session must have been opened with:
+
+  ssh -L localhost:53682:localhost:53682 $(logname 2>/dev/null || echo admin)@$(hostname -I 2>/dev/null | awk '{print $1}')
+
+If it was not, press Ctrl+C, reconnect with that line and run this again.
+
+TXT
+  if [ "$kind" = dropbox ]; then
+    id=$(ask "Your Dropbox app key (Enter to use rclone's shared one): ")
+    [ -z "$id" ] || secret=$(askpw "Its app secret (not shown): ")
+  else
+    id=$(ask "Your own Google client ID (Enter to use rclone's shared one): ")
+    [ -z "$id" ] || secret=$(askpw "Its client secret (not shown): ")
+  fi
+  { echo "[cloud]"; echo "type = $kind"
+    # drive.file: this Pi can only see the files it made itself, not the rest of the Drive
+    if [ "$kind" = drive ]; then echo "scope = drive.file"; echo "use_trash = false"; fi
+    if [ -n "$id" ]; then echo "client_id = $id"; echo "client_secret = $secret"; fi; } > "$RCLONE_CONFIG"
+  say "Open the http://127.0.0.1:53682/... address below in your Mac's browser and allow access."
+  rclone config reconnect cloud: --auto-confirm
+  rclone lsd cloud: >/dev/null || die "$label did not accept the sign in"
+  RESTIC_REPOSITORY="rclone:cloud:$REPO_NAME"
+  say "Connected to $label."
+}
+
+connect() {
+  install -d -m 700 "$CONF" "$VAR" "$VAR/cache"
+  packages restic openssh-client curl python3
+  SFTP_COMMAND=""
+  say "Where should the backups go?"
+  say "  1) A server of yours over SSH (recommended)"
+  say "  2) Dropbox"
+  say "  3) Google Drive (its sign in may stop working from April 2027)"
+  case "$(ask "1, 2 or 3: ")" in
+    1) connect_ssh ;;
+    2) connect_cloud dropbox ;;
+    3) connect_cloud drive ;;
+    *) die "please answer 1, 2 or 3" ;;
+  esac
+  { printf 'RESTIC_REPOSITORY=%q\n' "$RESTIC_REPOSITORY"; printf 'SFTP_COMMAND=%q\n' "$SFTP_COMMAND"; } > "$CONF/env"
+}
+
+repo_exists() {   # needs a password file, any content will do for this question
+  local out
+  if out=$(r cat config 2>&1); then return 0; fi
+  if grep -qiE "wrong password|no key found" <<<"$out"; then return 0; fi
+  if grep -qiE "is there a repository|does not exist|no such file|not found" <<<"$out"; then return 1; fi
+  die "cannot reach the backup location: $(tail -n1 <<<"$out")"
+}
+
+existing_password() {
+  local _
+  for _ in 1 2 3; do
+    askpw "Backup password from your password manager (not shown): " > "$CONF/password"
+    if r cat config >/dev/null 2>&1; then return 0; fi
+    say "That password does not open the backup."
+  done
+  rm -f "$CONF/password"; die "no working password"
+}
+
+new_password() {
+  local pw back
+  pw=$(python3 -c "import secrets; a='abcdefghjkmnpqrstuvwxyz23456789'; print('_'.join(''.join(secrets.choice(a) for _ in range(5)) for _ in range(6)))")
+  say ""
+  say "Your backup password. Save it in your password manager NOW:"
+  say ""
+  say "    $pw"
+  say ""
+  say "Without it nobody can open the backups, including you. It must not live only on this Pi."
+  while :; do
+    back=$(ask "Paste it back from your password manager to continue: ")
+    [ "$back" = "$pw" ] && break
+    say "That does not match, try again."
+  done
+  printf '%s' "$pw" > "$CONF/password"
+}
+
+# -------------------------------------------------------------------- backup
+collect() {       # everything needed to rebuild the Pi goes into $1
+  local s=$1 f
+  rm -rf "$s"; mkdir -p "$s/app" "$s/system"
+  # databases are copied through SQLite so a copy taken mid write is still sound
+  python3 - "$APP" "$s/app" <<'PY'
+import glob, os, sqlite3, sys
+app, out = sys.argv[1:]
+found = glob.glob(app + "/data/*.db") + glob.glob(app + "/*.db")
+if not any(p.endswith("/data/tado-local.db") for p in found):
+    sys.exit("TadoLocal's database (data/tado-local.db) was not found")
+for path in found:
+    dst = os.path.join(out, os.path.relpath(path, app))
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    a, b = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30), sqlite3.connect(dst)
+    a.backup(b)
+    state = b.execute("PRAGMA quick_check").fetchone()[0]
+    a.close(); b.close()
+    if state != "ok":
+        sys.exit(f"{path} is damaged: {state}")
+PY
+  for f in config.yaml runtime.json; do [ ! -f "$APP/$f" ] || cp -a "$APP/$f" "$s/app/"; done
+  mkdir -p "$s/app/controller"; cp -a "$APP"/controller/*.py "$s/app/controller/"
+  if [ -d "$APP/data" ]; then
+    find "$APP/data" -maxdepth 1 -type f ! -name '*.db' ! -name '*.db-*' -exec cp -a {} "$s/app/data/" \;
+  fi
+  if [ -d "$APP/TadoLocal" ]; then
+    mkdir -p "$s/app/TadoLocal"; tar -C "$APP/TadoLocal" --exclude=.git --exclude=__pycache__ -cf - . | tar -C "$s/app/TadoLocal" -xf -
+    git -c safe.directory='*' -C "$APP/TadoLocal" rev-parse HEAD > "$s/system/tadolocal-commit.txt" 2>/dev/null || true
+  fi
+  if [ -x "$APP/venv/bin/pip" ]; then "$APP/venv/bin/pip" freeze 2>/dev/null > "$s/system/pip-freeze.txt" || true; fi
+  mkdir -p "$s/system/units"; cp -a /etc/systemd/system/tado-*.service "$s/system/units/" 2>/dev/null || true
+  # VPN and network settings live on the same card
+  for f in /etc/wireguard /etc/pivpn /etc/iptables /etc/nftables.conf /etc/sysctl.conf /etc/sysctl.d \
+           /etc/dhcpcd.conf /etc/NetworkManager/system-connections /etc/hostname /etc/hosts; do
+    if [ -e "$f" ]; then mkdir -p "$s/system/files$(dirname "$f")"; cp -a "$f" "$s/system/files$f"; fi
+  done
+  for f in /home/*/configs; do    # PiVPN keeps the phone and laptop profiles here
+    if [ -d "$f" ]; then mkdir -p "$s/system/files$(dirname "$f")"; cp -a "$f" "$s/system/files$f"; fi
+  done
+  systemctl list-unit-files 'wg-quick@*' --state=enabled --no-legend 2>/dev/null | awk '{print $1}' > "$s/system/wireguard-enabled.txt" || true
+  crontab -l > "$s/system/root-crontab.txt" 2>/dev/null || true
+  dpkg --get-selections > "$s/system/packages.txt"
+  date -Is > "$s/system/made.txt"
+}
+
+do_backup() {     # runs as its own process so that any failure really stops it
+  load
+  trap 'rm -rf "$VAR/stage"' EXIT
+  collect "$VAR/stage"
+  r unlock >/dev/null 2>&1 || true       # clear a lock left by a power cut
+  r backup --quiet --host heating-pi --tag nightly "$VAR/stage"
+  if [ "$(date +%u)" = 7 ]; then
+    r forget --quiet --host heating-pi --group-by host "${KEEP[@]}" --prune
+    r check --quiet --read-data-subset=5%
+  else
+    r forget --quiet --host heating-pi --group-by host "${KEEP[@]}"
+  fi
+}
+
+backup() {
+  local log="$VAR/last.log" rc=0
+  install -d -m 700 "$VAR"
+  bash "$ME" _backup > "$log" 2>&1 || rc=$?
+  # the controller reads this file: dashboard line, and a push after two bad days
+  python3 - "$APP/backup.json" "$rc" "$log" <<'PY'
+import json, os, sys, time
+path, rc, log = sys.argv[1:]
+try:
+    old = json.load(open(path))
+except (OSError, ValueError):
+    old = {}
+lines = [l.strip() for l in open(log, errors="replace") if l.strip() and not l.startswith("Stopped at")]
+new = {"tried": int(time.time()),
+       "ok": int(time.time()) if rc == "0" else old.get("ok"),
+       "since": old.get("since") or int(time.time()),
+       "error": None if rc == "0" else (lines[-1][:200] if lines else "unknown error")}
+tmp = path + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(new, f)
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
+PY
+  if [ "$rc" != 0 ]; then cat "$log" >&2; die "the backup failed"; fi
+  say "Backup finished."
+}
+
+fetch() {         # unpack the newest backup into $1 and prove it is usable
+  rm -rf "$1"; mkdir -p "$1"
+  r restore "latest:$VAR/stage" --host heating-pi --target "$1" >/dev/null
+  python3 - "$1" <<'PY'
+import glob, os, sqlite3, sys
+root = sys.argv[1]
+for need in ("app/config.yaml", "app/controller/controller.py", "app/data/tado-local.db"):
+    if not os.path.exists(os.path.join(root, need)):
+        sys.exit(f"the backup has no {need}")
+for p in glob.glob(root + "/app/**/*.db", recursive=True):
+    if sqlite3.connect(p).execute("PRAGMA quick_check").fetchone()[0] != "ok":
+        sys.exit(f"{p} is damaged in the backup")
+PY
+}
+
+schedule() {
+  [ "$ME" = "$SELF" ] || install -m 755 "$ME" "$SELF"
+  cat > /etc/systemd/system/tado-backup.service <<UNITFILE
+[Unit]
+Description=Nightly encrypted backup of the heating Pi
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=$SELF backup
+Nice=10
+TimeoutStartSec=2h
+UNITFILE
+  cat > /etc/systemd/system/tado-backup.timer <<UNITFILE
+[Unit]
+Description=Nightly encrypted backup of the heating Pi
+
+[Timer]
+OnCalendar=*-*-* 03:35:00
+RandomizedDelaySec=10m
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNITFILE
+  chmod 644 /etc/systemd/system/tado-backup.service /etc/systemd/system/tado-backup.timer
+  systemctl daemon-reload
+  systemctl enable --now tado-backup.timer
+}
+
+setup() {
+  [ -f "$APP/data/tado-local.db" ] || die "no install found in $APP. On a new card use: sudo $0 restore"
+  connect; load
+  [ -f "$CONF/password" ] || printf 'x' > "$CONF/password"
+  if repo_exists; then
+    say "There is already a backup at that location."
+    r cat config >/dev/null 2>&1 || existing_password
+  else
+    new_password
+    r init >/dev/null
+  fi
+  schedule
+  say "Making the first backup, this can take a few minutes..."
+  backup
+  say "Checking that it can be restored..."
+  fetch "$VAR/test"; cmp -s "$VAR/test/app/controller/controller.py" "$APP/controller/controller.py" || die "the test restore does not match"
+  rm -rf "$VAR/test"
+  say ""
+  say "All set. A backup runs every night at about 03:40 and the dashboard shows the last one."
+}
+
+# ------------------------------------------------------------------- restore
+restore() {
+  if [ -e "$APP/data/tado-local.db" ]; then
+    [ "$(ask "This Pi already has an install. Type REPLACE to put the backup in its place: ")" = REPLACE ] || die "nothing changed"
+  fi
+  connect; load
+  [ -f "$CONF/password" ] || printf 'x' > "$CONF/password"
+  repo_exists || die "there is no backup at that location"
+  r cat config >/dev/null 2>&1 || existing_password
+  local d="$VAR/restored" f name
+  say "Downloading the latest backup..."
+  fetch "$d"
+  say "Backup made: $(cat "$d/system/made.txt")"
+
+  say "Rebuilding the heating controller, about 10 minutes on a Pi 2..."
+  packages python3-venv git iputils-ping iproute2
+  systemctl stop "$UNIT" tado-local 2>/dev/null || true
+  [ ! -e "$APP" ] || mv "$APP" "$APP.before-$(date +%Y%m%d-%H%M%S)"
+  id tado >/dev/null 2>&1 || useradd -r -M -d "$APP" -s /usr/sbin/nologin tado
+  install -d -m 755 "$APP"
+  cp -a "$d/app/." "$APP/"
+  chown -R tado:tado "$APP"; chmod 700 "$APP/data"; chmod 755 "$APP" "$APP/controller"
+  sudo -u tado python3 -m venv "$APP/venv"
+  grep -E '^[A-Za-z0-9_.-]+==' "$d/system/pip-freeze.txt" > "$APP/constraints.txt" 2>/dev/null || true
+  chown tado:tado "$APP/constraints.txt"
+  local src=(requests pyyaml); [ ! -d "$APP/TadoLocal" ] || src+=("$APP/TadoLocal")
+  sudo -u tado env HOME="$APP" "$APP/venv/bin/pip" install -q --no-cache-dir -c "$APP/constraints.txt" "${src[@]}" \
+    || sudo -u tado env HOME="$APP" "$APP/venv/bin/pip" install -q --no-cache-dir "${src[@]}"
+  cp "$d"/system/units/tado-local.service "$d"/system/units/tado-aa-controller.service /etc/systemd/system/
+  chmod 644 /etc/systemd/system/tado-*.service
+  systemctl daemon-reload
+  systemctl enable --now tado-local "$UNIT"
+
+  if [ -d "$d/system/files/etc/wireguard" ]; then
+    say "Putting the WireGuard settings back..."
+    packages wireguard
+    cp -a "$d/system/files/etc/wireguard/." /etc/wireguard/
+    chown -R root:root /etc/wireguard; chmod -R go= /etc/wireguard
+    for f in "$d"/system/files/etc/sysctl.d/*.conf "$d/system/files/etc/sysctl.conf"; do
+      if [ -f "$f" ] && grep -qE '^[^#]*ip_forward *= *1' "$f"; then
+        echo 'net.ipv4.ip_forward=1' > /etc/sysctl.d/99-wireguard-forward.conf; chmod 644 /etc/sysctl.d/99-wireguard-forward.conf
+        sysctl -q --system || true
+      fi
+    done
+    while read -r name; do
+      if [ -n "$name" ]; then systemctl enable --now "$name" || say "WireGuard ($name) did not start, check: journalctl -u $name"; fi
+    done < "$d/system/wireguard-enabled.txt"
+  fi
+  schedule
+  say ""
+  say "Done. Check the dashboard and your VPN."
+  say "Other saved system files (firewall rules, network, phone VPN profiles) are in $d/system/files"
+  say "in case you need one. Delete $d when you are happy, it is not encrypted."
+}
+
+# ------------------------------------------------------------------- updates
+port() { "$APP/venv/bin/python" -c "import yaml;w=yaml.safe_load(open('$APP/config.yaml')).get('web') or {};print(w.get('port',8080) if w.get('password') and w.get('enabled',True) else '')" 2>/dev/null || true; }
+
+healthy() {       # the same process must stay up and answer for a while
+  local pid p i
+  p=$(port)
+  sleep 5; pid=$(systemctl show -p MainPID --value "$UNIT")
+  for i in $(seq 1 12); do
+    if [ -z "$p" ] || curl -fsS -m 5 -o /dev/null "http://127.0.0.1:$p/login" 2>/dev/null; then break; fi
+    [ "$i" != 12 ] || return 1
+    sleep 5
+  done
+  sleep 20
+  [ "$pid" != 0 ] && [ "$(systemctl show -p MainPID --value "$UNIT")" = "$pid" ] && systemctl is-active -q "$UNIT"
+}
+
+put() { install -m 644 -o tado -g tado "$1" "$APP/controller/controller.py"; systemctl restart "$UNIT"; }
+
+update() {
+  local new=${1:-} cur="$APP/controller/controller.py" prev="$APP/controller.previous"
+  [ -n "$new" ] || new="/home/${SUDO_USER:-admin}/controller.py"
+  [ -f "$new" ] || die "$new not found"
+  if cmp -s "$new" "$cur"; then say "That version is already installed."; return 0; fi
+  # load it once, as the unprivileged user, before touching the running one
+  install -d -m 755 "$APP/.check"; install -m 644 "$new" "$APP/.check/controller.py"
+  if ! sudo -u tado "$APP/venv/bin/python" -B -c "import sys; sys.path.insert(0,'$APP/.check'); import controller; controller.Controller, controller.main"; then
+    rm -rf "$APP/.check"; die "the new file does not load, nothing was changed"
+  fi
+  rm -rf "$APP/.check"
+  cp -a "$cur" "$prev"
+  say "Installing and watching it for about 30 seconds..."
+  put "$new"
+  if healthy; then
+    say "Updated. The new version is running."
+    say "If something seems wrong later: sudo tado-tools rollback"
+    return 0
+  fi
+  say "The new version did not stay up. Its last log lines:"
+  journalctl -u "$UNIT" -n 15 --no-pager 2>/dev/null | cut -c1-160 || true
+  put "$prev"
+  if healthy; then die "rolled back, the previous version is running again"; fi
+  die "rolled back, but the previous version is not healthy either. Check: journalctl -u $UNIT"
+}
+
+rollback() {
+  local cur="$APP/controller/controller.py" prev="$APP/controller.previous"
+  [ -f "$prev" ] || die "there is no previous version"
+  cp -a "$cur" "$cur.tmp"; put "$prev"; mv "$cur.tmp" "$prev"
+  healthy || die "the previous version is not healthy. Check: journalctl -u $UNIT"
+  say "Back on the previous version. Run the same command again to undo that."
+}
+
+[ -z "${2:-}" ] || set -- "$1" "$(readlink -f "$2")"
+cd /    # the tado user may not be allowed into the current folder
+case "${1:-}" in
+  setup) setup ;;
+  backup) load; backup ;;
+  _backup) do_backup ;;
+  list) load; r snapshots --compact ;;
+  restore) restore ;;
+  update) update "${2:-}" ;;
+  rollback) rollback ;;
+  *) sed -n '2,11p' "$ME" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac

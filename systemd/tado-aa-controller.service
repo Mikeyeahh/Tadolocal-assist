@@ -1,0 +1,14 @@
+[Unit]
+Description=tado-aa-local controller (presence, open window, max temp)
+After=tado-local.service
+Wants=tado-local.service
+
+[Service]
+User=tado
+WorkingDirectory=/opt/tado-aa-local
+ExecStart=/opt/tado-aa-local/venv/bin/python -u controller/controller.py config.yaml
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

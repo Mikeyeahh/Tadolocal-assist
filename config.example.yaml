@@ -1,0 +1,80 @@
+# Copy to config.yaml and edit. config.yaml holds secrets, never commit or post it.
+tadolocal:
+  url: http://127.0.0.1:4407
+  api_key: ""            # set if you enable TADO_API_KEYS on TadoLocal
+
+dry_run: true            # log actions only; set false once the logs look right
+log_level: INFO
+poll_seconds: 30         # local polling, costs no tado cloud quota
+
+zones: []                # empty = all zones, or a list of zone ids e.g. ["1", "3"]
+
+presence:
+  enabled: true
+  check_seconds: 60
+  away_after_minutes: 20 # hysteresis for phones dropping off WiFi when asleep
+  away_temperature: 15   # setback while everyone is out, 0 = heating off
+  devices:
+    - name: Alex
+      ip: 192.168.1.50   # DHCP reservation, fixed (not rotating) private WiFi address
+    - name: Sam
+      ip: 192.168.1.51
+
+arrival:                 # preheat when your phone says you are on the way home
+  enabled: false
+  topic: ""              # a SECOND private ntfy topic, different from notify.topic. openssl rand -hex 16
+  secret: ""             # shared word your phone must send. openssl rand -hex 8
+  window_minutes: 90     # stay warm this long unless a phone joins the WiFi
+  # url: https://ntfy.sh # defaults to notify.url
+
+open_window:
+  enabled: true
+  drop_c: 0.8            # temperature fall that counts as an open window
+  window_minutes: 5      # measured over this period while the zone is calling for heat
+  off_minutes: 15        # heating off for this long, then schedule resumes
+  smart_resume: true     # resume as soon as the room warms up again (window closed)
+  recover_c: 0.3         # rise from the lowest point that counts as closed; off_minutes is the maximum
+  cooldown_minutes: 20   # ignore further drops after resuming
+
+not_warming:             # alert when a room 1 degree or more below target is not heating up
+  enabled: true
+  after_minutes: 60
+  min_rise_c: 0.3        # it must gain at least this much in that time
+
+humidity:                # alert when a room stays damp; per room limits are set on the dashboard
+  enabled: true
+  limit: 65              # percent
+  after_minutes: 120
+
+max_temperature: 23      # null to disable
+
+web:                     # dashboard: live log, room status, manual overrides
+  enabled: true
+  bind: 0.0.0.0          # use 127.0.0.1 to reach it only through an SSH tunnel
+  port: 8080
+  password: ""           # required, any username works. Generate: openssl rand -hex 12
+
+notify:
+  enabled: true
+  url: https://ntfy.sh     # or your own ntfy server
+  topic: ""                # long random name, run: openssl rand -hex 16
+  token: ""                # only for a protected/self hosted topic
+  events: [start, away, home, window_open, window_closed, max_temp, error]
+  hold_during_fault: true  # ntfy.sh loses iPhone pushes at these minutes of every hour, so wait them out
+  hold_from_minute: 55
+  hold_until_minute: 25
+  quiet_hours:             # only faults and the night check get through, the rest waits for one summary
+    enabled: true
+    from_hour: 22
+    until_hour: 7
+
+night_check:             # push when a bedroom stays too cold or too hot; pick the rooms on the dashboard
+  enabled: true
+  low: 16
+  high: 24             # leave 2 degrees or so above the usual target, radiators overshoot
+  from_hour: 20
+  until_hour: 7
+
+heartbeat:               # an outside service that emails you when this Pi goes silent (healthchecks.io)
+  url: ""                # the private ping address, empty = off
+  every_minutes: 5

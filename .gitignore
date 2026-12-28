@@ -1,0 +1,15 @@
+# secrets and home data, never commit these
+config.yaml
+runtime.json
+backup.json
+history.db*
+data/
+state/
+*.db
+*.log
+
+__pycache__/
+*.pyc
+venv/
+.venv/
+.DS_Store

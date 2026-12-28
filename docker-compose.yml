@@ -1,0 +1,18 @@
+services:
+  tadolocal:
+    build: ./tadolocal
+    network_mode: host          # HomeKit session to the bridge on the LAN
+    restart: unless-stopped
+    volumes:
+      - ./data:/data            # pairing keys + state db, back this up
+    # environment:
+    #   - TADO_API_KEYS=change-me   # then set the same key in config.yaml
+
+  controller:
+    build: ./controller
+    network_mode: host          # needs L2 adjacency to the phones for ARP
+    cap_add: [NET_RAW]
+    restart: unless-stopped
+    volumes:
+      - ./state:/app/state          # put config.yaml in here, the controller saves its state next to it
+    depends_on: [tadolocal]
